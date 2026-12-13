@@ -8,6 +8,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, Field
 from typing import List, TypedDict, Literal
 from pathlib import Path
+import os
 
 from langgraph.graph import StateGraph, START, END
 from dotenv import load_dotenv
@@ -21,7 +22,7 @@ struct_llm = ChatGroq(model="openai/gpt-oss-20b", temperature=0, max_tokens=1500
 
 embeddings = MistralAIEmbeddings(model="mistral-embed")
 
-PDF_PATH = Path(__file__).resolve().parents[2] / "Documents" / "Intro_to_ML.pdf"
+PDF_PATH = Path(os.getenv("PDF_PATH") or Path(__file__).resolve().parent / "documents" / "Intro_to_ML.pdf")
 docs = PyPDFLoader(str(PDF_PATH)).load()
 splits = RecursiveCharacterTextSplitter(chunk_size=950, chunk_overlap=180).split_documents(docs)
 vs = Chroma.from_documents(splits, embeddings)

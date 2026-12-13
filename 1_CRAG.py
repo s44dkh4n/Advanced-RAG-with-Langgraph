@@ -1,6 +1,7 @@
 
 from typing import List, TypedDict, Literal
 from pathlib import Path
+import os
 from pydantic import BaseModel, Field
 import re
 
@@ -19,22 +20,28 @@ from langchain_community.tools.tavily_search import TavilySearchResults
 
 load_dotenv()
 
-# Models / hyper-parameters
-# qwen/qwen3-32b was retired on Groq; reasoning_format="hidden" keeps <think> text out of outputs
+# Models 
 llm = ChatGroq(model="qwen/qwen3.8-27b", temperature=0, reasoning_format="hidden", max_tokens=900, max_retries=8)
-# Structured output (grading, filtering, query rewrite) uses gpt-oss-20b: Qwen3.8 on Groq returns malformed tool calls
-struct_llm = ChatGroq(model="openai/gpt-oss-20b", temperature=0, max_tokens=1500, max_retries=8)
+
+struct_llm = ChatGroq(model="openai/gpt-oss-20b", temperature=0, max_tokens=1500, max_retries=8, reasoning_effort="low")
+
 embeddings = MistralAIEmbeddings(model="mistral-embed")
 
 UPPER_THRESHOLD = 0.7  # above -> Correct
 LOWER_THRESHOLD = 0.35  # below -> Incorrect
 
 # VECTOR STORE CREATION
-# Resolve the PDF from this file's location (AI/Documents) so the script works from any working directory
-PDF_PATH = Path(__file__).resolve().parents[2] / "Documents" / "Intro_to_ML.pdf"
-docs = PyPDFLoader(str(PDF_PATH)).load()
-splits = RecursiveCharacterTextSplitter(chunk_size=950, chunk_overlap=180).split_documents(docs)
-vs = Chroma.from_documents(splits, embeddings)
+PDF_PATH = Path(os.getenv("PDF_PATH") or Path(__file__).resolve().parent / "documents" / "Intro_to_ML.pdf")
+CHROMA_DIR = Path(__file__).resolve().parent / "chroma_db"
+
+if CHROMA_DIR.exists():
+    vs = Chroma(persist_directory=str(CHROMA_DIR), embedding_function=embeddings)
+else:
+    if not PDF_PATH.exists():
+        raise FileNotFoundError(f"PDF not found at {PDF_PATH}. Put it in documents/ or set PDF_PATH.")
+    docs = PyPDFLoader(str(PDF_PATH)).load()
+    splits = RecursiveCharacterTextSplitter(chunk_size=950, chunk_overlap=180).split_documents(docs)
+    vs = Chroma.from_documents(splits, embeddings, persist_directory=str(CHROMA_DIR))
 retriever = vs.as_retriever(search_type= "similarity", search_kwargs={"k": 6})
 
 
@@ -103,14 +110,15 @@ def evaluate_docs(state: CRAGState):
     )
 
     eval_llm = struct_llm.with_structured_output(DocEvalScore, method="json_schema")
-    eval_chain = doc_eval_prompt | eval_llm
+    eval_chain = doc_eval_prompt | eval_llm.with_retry(stop_after_attempt=3)
 
     scores : List[float] = []
     good : List[Document] = []
-    for doc in state['docs']:
-        
-        # Score each chunk on its own, not the whole retrieved set
-        result = eval_chain.invoke({"question": state["query"], "chunk": doc.page_content})
+    # Score each chunk on its own, but all chunks concurrently
+    inputs = [{"question": state["query"], "chunk": d.page_content} for d in state["docs"]]
+    results = eval_chain.batch(inputs) if inputs else []
+
+    for doc, result in zip(state["docs"], results):
         scores.append(result.score)
 
         if result.score > LOWER_THRESHOLD:
@@ -123,7 +131,7 @@ def evaluate_docs(state: CRAGState):
             "reason": f"Atleast one doc has a score > {UPPER_THRESHOLD}."
         }
 
-    # No chunk cleared the lower threshold, so the local knowledge base cannot answer this
+    # No chunk cleared the lower threshold so the local knowledge base cannot answer this
     elif len(good) == 0:
         return {
             "good_docs": [],
@@ -169,9 +177,9 @@ def refine(state: CRAGState):
     )
 
     filter_llm = struct_llm.with_structured_output(KeptSentences, method="json_schema")
-    filter_chain = filter_prompt | filter_llm
+    filter_chain = filter_prompt | filter_llm.with_retry(stop_after_attempt=3)
 
-    # One batched call instead of one LLM call per sentence (avoids 50-150 calls and rate limits)
+    # One batched call instead of one LLM call per sentence 
     numbered = "\n".join(f"[{i}] {s}" for i, s in enumerate(strips))
     result = filter_chain.invoke({"question": state["query"], "sentences": numbered})
     keep_idx = sorted({i for i in result.keep if 0 <= i < len(strips)})
@@ -204,7 +212,7 @@ def query_rewrite(state: CRAGState):
     )
 
     rewrite_llm = struct_llm.with_structured_output(WebQuery, method="json_schema")
-    rewrite_chain = rewrite_prompt | rewrite_llm
+    rewrite_chain = rewrite_prompt | rewrite_llm.with_retry(stop_after_attempt=3)
 
     out = rewrite_chain.invoke({"question": state['query']})
 
@@ -273,11 +281,9 @@ g.add_conditional_edges(
     },
 )
 
-# non-correct path
 g.add_edge("rewrite_query", "web_search")
 g.add_edge("web_search", "refine")
 
-# correct path already goes to refine
 g.add_edge("refine", "generate")
 g.add_edge("generate", END)
 
