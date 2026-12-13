@@ -8,6 +8,3 @@
 3. Run `python 1_CRAG.py`. The Chroma index is built on first run and saved to `chroma_db/`.
 
 Delete `chroma_db/` to rebuild the index after changing the PDF.
-
-## Tests
-`pytest test_1_CRAG.py` (offline). `RUN_LIVE=1 pytest -m live -s` calls the real APIs.
