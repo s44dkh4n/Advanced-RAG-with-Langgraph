@@ -18,14 +18,21 @@ load_dotenv()
 # Models / hyper-parameters
 llm = ChatGroq(model="qwen/qwen3.8-27b", temperature=0, reasoning_format="hidden", max_tokens=900, max_retries=8)
 
-struct_llm = ChatGroq(model="openai/gpt-oss-20b", temperature=0, max_tokens=1500, max_retries=8)
+struct_llm = ChatGroq(model="openai/gpt-oss-20b", temperature=0, max_tokens=1500, max_retries=8, reasoning_effort="low")
 
 embeddings = MistralAIEmbeddings(model="mistral-embed")
 
 PDF_PATH = Path(os.getenv("PDF_PATH") or Path(__file__).resolve().parent / "documents" / "Intro_to_ML.pdf")
-docs = PyPDFLoader(str(PDF_PATH)).load()
-splits = RecursiveCharacterTextSplitter(chunk_size=950, chunk_overlap=180).split_documents(docs)
-vs = Chroma.from_documents(splits, embeddings)
+CHROMA_DIR = Path(__file__).resolve().parent / "chroma_db"
+
+if CHROMA_DIR.exists():
+    vs = Chroma(persist_directory=str(CHROMA_DIR), embedding_function=embeddings)
+else:
+    if not PDF_PATH.exists():
+        raise FileNotFoundError(f"PDF not found at {PDF_PATH}. Put it in documents/ or set PDF_PATH.")
+    docs = PyPDFLoader(str(PDF_PATH)).load()
+    splits = RecursiveCharacterTextSplitter(chunk_size=950, chunk_overlap=180).split_documents(docs)
+    vs = Chroma.from_documents(splits, embeddings, persist_directory=str(CHROMA_DIR))
 retriever = vs.as_retriever(search_type= "similarity", search_kwargs={"k": 6})
 
 # UTILITY CLASSES AND FUNCTIONS
@@ -101,7 +108,7 @@ decide_retrieval_prompt = ChatPromptTemplate.from_messages(
     ]
 )
 
-should_retrieve_llm = struct_llm.with_structured_output(RetrieveDecision, method="json_schema")
+should_retrieve_llm = struct_llm.with_structured_output(RetrieveDecision, method="json_schema").with_retry(stop_after_attempt=3)
 
 def decide_retrieval(state: SelfRAGState):
     decision: RetrieveDecision = should_retrieve_llm.invoke(
@@ -157,19 +164,13 @@ is_relevant_prompt = ChatPromptTemplate.from_messages(
 )
 
 
-relevance_llm = struct_llm.with_structured_output(RelevanceDecision, method="json_schema")
+relevance_llm = struct_llm.with_structured_output(RelevanceDecision, method="json_schema").with_retry(stop_after_attempt=3)
 
 def is_relevant(state: SelfRAGState):
-    relevant_docs: List[Document] = []
-    for doc in state.get("docs", []):
-        decision: RelevanceDecision = relevance_llm.invoke(
-            is_relevant_prompt.format_messages(
-                question=state["question"],
-                document=doc.page_content,
-            )
-        )
-        if decision.is_relevant:
-            relevant_docs.append(doc)
+    docs = state.get("docs", [])
+    prompts = [is_relevant_prompt.format_messages(question=state["question"], document=d.page_content) for d in docs]
+    decisions = relevance_llm.batch(prompts) if prompts else []
+    relevant_docs = [d for d, dec in zip(docs, decisions) if dec.is_relevant]
     return {"relevant_docs": relevant_docs}
 
 
@@ -221,12 +222,12 @@ issup_prompt = ChatPromptTemplate.from_messages(
             "- fully_supported:\n"
             "  Every meaningful claim is explicitly supported by CONTEXT, and the ANSWER does NOT introduce\n"
             "  any qualitative/interpretive words that are not present in CONTEXT.\n"
-            "  (Examples of disallowed words unless present in CONTEXT: culture, generous, robust, designed to,\n"
-            "  supports professional development, best-in-class, employee-first, etc.)\n\n"
+            "  (Examples of disallowed words unless present in CONTEXT: always, never, best, robust, powerful,\n"
+            "  state-of-the-art, guaranteed, etc.)\n\n"
             "- partially_supported:\n"
             "  The core facts are supported, BUT the ANSWER includes ANY abstraction, interpretation, or qualitative\n"
-            "  phrasing not explicitly stated in CONTEXT (e.g., calling policies 'culture', saying leave is 'generous',\n"
-            "  or inferring outcomes like 'supports professional development').\n\n"
+            "  phrasing not explicitly stated in CONTEXT (e.g., calling a method 'robust', saying it 'always works',\n"
+            "  or inferring outcomes the CONTEXT does not state).\n\n"
             "- no_support:\n"
             "  The key claims are not supported by CONTEXT.\n\n"
             "Rules:\n"
@@ -245,7 +246,7 @@ issup_prompt = ChatPromptTemplate.from_messages(
 )
 
 
-issup_llm = struct_llm.with_structured_output(IsSUPDecision, method="json_schema")
+issup_llm = struct_llm.with_structured_output(IsSUPDecision, method="json_schema").with_retry(stop_after_attempt=3)
 
 def is_sup(state: SelfRAGState):
     decision: IsSUPDecision = issup_llm.invoke(
@@ -260,13 +261,14 @@ def is_sup(state: SelfRAGState):
 
 MAX_RETRIES = 2  
 
-def route_after_issup(state: SelfRAGState) -> Literal["accept_answer", "revise_answer"]:
+def route_after_issup(state: SelfRAGState) -> Literal["accept_answer", "revise_answer", "no_answer_found"]:
     # fully supported -> move forward to IsUSE (via "accept_answer" label)
     if state.get("issup") == "fully_supported":
         return "accept_answer"
 
     if state.get("retries", 0) >= MAX_RETRIES:
-        return "accept_answer"  # will go to is_use, then likely not_useful -> no_answer_found
+        # never return an answer the context does not support
+        return "no_answer_found" if state.get("issup") == "no_support" else "accept_answer"
 
     return "revise_answer"
 
@@ -338,7 +340,7 @@ isuse_prompt = ChatPromptTemplate.from_messages(
     ]
 )
 
-isuse_llm = struct_llm.with_structured_output(IsUSEDecision, method="json_schema")
+isuse_llm = struct_llm.with_structured_output(IsUSEDecision, method="json_schema").with_retry(stop_after_attempt=3)
 
 def is_use(state: SelfRAGState):
     decision: IsUSEDecision = isuse_llm.invoke(
@@ -390,7 +392,7 @@ rewrite_for_retrieval_prompt = ChatPromptTemplate.from_messages(
 )
 
 
-rewrite_llm = struct_llm.with_structured_output(RewriteDecision, method="json_schema")
+rewrite_llm = struct_llm.with_structured_output(RewriteDecision, method="json_schema").with_retry(stop_after_attempt=3)
 
 def rewrite_question(state: SelfRAGState):
     decision: RewriteDecision = rewrite_llm.invoke(
@@ -434,9 +436,7 @@ g.add_node("is_use", is_use)
 
 g.add_node("rewrite_question", rewrite_question)
 
-# --------------------
 # Edges
-# --------------------
 g.add_edge(START, "decide_retrieval")
 
 g.add_conditional_edges(
@@ -470,6 +470,7 @@ g.add_conditional_edges(
     {
         "accept_answer": "is_use",      
         "revise_answer": "revise_answer",
+        "no_answer_found": "no_answer_found",
     },
 )
 
